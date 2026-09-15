@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import sys
 import threading
 import time
@@ -16,12 +17,12 @@ if str(_REPO_ROOT) not in sys.path:
 
 
 from xrobotoolkit_teleop.hardware.x2_ros2_teleop_controller import (
+    DEFAULT_ARM_COMMAND_TOPIC,
     DEFAULT_ARM_STATE_TOPIC,
     DEFAULT_HEAD_COMMAND_TOPIC,
     DEFAULT_HEAD_STATE_TOPIC,
     DEFAULT_HARDWARE_COMMAND_SPECS,
     DEFAULT_MODEL_TO_HARDWARE_JOINT_MAP,
-    DEFAULT_UPPER_BODY_COMMAND_TOPIC,
     ARM_MODEL_JOINT_NAMES,
     HEAD_MODEL_JOINT_NAMES,
     JointCommandSpec,
@@ -119,6 +120,29 @@ def _clip_targets(
     return clipped
 
 
+def _parse_custom_targets_json(
+    targets_json: str,
+    allowed_joint_names: list[str],
+    command_specs: dict[str, JointCommandSpec],
+) -> dict[str, float]:
+    if not targets_json.strip():
+        return {}
+
+    parsed = json.loads(targets_json)
+    if not isinstance(parsed, dict):
+        raise ValueError("--arm-targets-json must be a JSON object mapping joint names to positions.")
+
+    allowed = set(allowed_joint_names)
+    unknown = sorted(set(parsed) - allowed)
+    if unknown:
+        raise ValueError(f"Unknown arm joint names in --arm-targets-json: {unknown}")
+
+    return _clip_targets(
+        {joint_name: float(position) for joint_name, position in parsed.items()},
+        command_specs,
+    )
+
+
 def _build_zero_targets(
     group_name: str,
     joint_names: list[str],
@@ -137,7 +161,7 @@ def _build_zero_targets(
 
 def main(
     arm_state_topic: str = DEFAULT_ARM_STATE_TOPIC,
-    arm_command_topic: str = DEFAULT_UPPER_BODY_COMMAND_TOPIC,
+    arm_command_topic: str = DEFAULT_ARM_COMMAND_TOPIC,
     head_state_topic: str = DEFAULT_HEAD_STATE_TOPIC,
     head_command_topic: str = DEFAULT_HEAD_COMMAND_TOPIC,
     leg_state_topic: str = DEFAULT_LEG_STATE_TOPIC,
@@ -149,8 +173,9 @@ def main(
     hold_duration_s: float = 0.5,
     publish_rate_hz: float = 100.0,
     initial_state_timeout_s: float = 10.0,
+    arm_targets_json: str = "",
 ):
-    """Move the X2 joints to the zero pose before teleoperation."""
+    """Move the X2 joints to a preset or custom pose before teleoperation."""
 
     if _ROS2_IMPORT_ERROR is not None:
         raise RuntimeError(
@@ -229,6 +254,11 @@ def main(
             group["group_name"]: interfaces[group["group_name"]].get_joint_positions()
             for group in group_configs
         }
+        custom_arm_targets = _parse_custom_targets_json(
+            arm_targets_json,
+            arm_joint_names,
+            command_specs,
+        )
         zero_targets = {
             group["group_name"]: _build_zero_targets(
                 group["group_name"],
@@ -237,6 +267,10 @@ def main(
             )
             for group in group_configs
         }
+        if custom_arm_targets:
+            zero_targets["arm"] = dict(start_targets["arm"])
+            zero_targets["arm"].update(custom_arm_targets)
+
         velocities = {
             group["group_name"]: _constant_velocities(
                 start_targets[group["group_name"]],
@@ -246,9 +280,12 @@ def main(
             for group in group_configs
         }
 
-        print("Moving X2 joints to zero pose...")
+        target_pose_name = "custom arm pose" if custom_arm_targets else "zero pose"
+        print(f"Moving X2 joints to {target_pose_name}...")
         for group in group_configs:
             print(f"  {group['group_name']} joints: {group['joint_names']}")
+        if custom_arm_targets:
+            print(f"  custom arm targets: {custom_arm_targets}")
         print(f"  duration: {move_duration_s:.2f}s, publish_rate: {publish_rate_hz:.1f}Hz")
         if include_lower_body:
             print("  lower body: enabled (legs + waist will also move to zero)")
@@ -292,7 +329,7 @@ def main(
                 )
             time.sleep(publish_period)
 
-        print("X2 has been moved to the zero pose.")
+        print(f"X2 has been moved to the {target_pose_name}.")
     finally:
         executor.shutdown()
         for interface in interfaces.values():

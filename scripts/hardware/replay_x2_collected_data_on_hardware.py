@@ -55,10 +55,11 @@ if str(_REPO_ROOT) not in sys.path:
 
 DEFAULT_ARM_STATE_TOPIC = "/aima/hal/joint/arm/state"
 DEFAULT_UPPER_BODY_COMMAND_TOPIC = "/upper_body/teleop_joint_states"
-DEFAULT_ARM_COMMAND_TOPIC = DEFAULT_UPPER_BODY_COMMAND_TOPIC
+DEFAULT_ARM_COMMAND_TOPIC = "/aima/hal/joint/arm/command"
 DEFAULT_HEAD_STATE_TOPIC = "/aima/hal/joint/head/state"
 DEFAULT_HEAD_COMMAND_TOPIC = "/aima/hal/joint/head/command"
 DEFAULT_HAND_COMMAND_TOPIC = "/aima/hal/joint/hand/command"
+DEFAULT_LAST_COMMAND_CACHE_PATH = Path("/tmp/x2_last_joint_command.json")
 
 
 ARM_JOINT_NAMES = [
@@ -345,6 +346,29 @@ def publish_head(interface, targets: dict[str, float], prev_targets: dict[str, f
     )
 
 
+def save_last_command_cache(
+    args: argparse.Namespace,
+    arm_targets: dict[str, float],
+    hand_targets: dict[str, float] | None,
+) -> None:
+    payload = {
+        "timestamp": time.time(),
+        "arm_command_topic": args.arm_command_topic,
+        "hand_command_topic": args.hand_command_topic,
+        "arm_command": {joint_name: float(value) for joint_name, value in arm_targets.items()},
+        "hand_command": (
+            {name: float(value) for name, value in hand_targets.items()}
+            if hand_targets is not None
+            else None
+        ),
+    }
+    try:
+        with DEFAULT_LAST_COMMAND_CACHE_PATH.open("w", encoding="utf-8") as f:
+            json.dump(payload, f)
+    except OSError as exc:
+        print(f"Warning: failed to write command cache {DEFAULT_LAST_COMMAND_CACHE_PATH}: {exc}")
+
+
 def setup_ros_interfaces(args: argparse.Namespace):
     from xrobotoolkit_teleop.hardware.x2_ros2_teleop_controller import (
         MultiThreadedExecutor,
@@ -491,6 +515,7 @@ def replay_hardware(traj: ReplayTrajectory, args: argparse.Namespace) -> None:
             else {name: current.get(name, first_targets[name]) for name in ARM_JOINT_NAMES}
         )
         previous_head = {name: 0.0 for name in HEAD_JOINT_NAMES}
+        previous_hand = None
 
         print("Starting hardware replay. Press Ctrl+C to stop.")
         while True:
@@ -506,12 +531,19 @@ def replay_hardware(traj: ReplayTrajectory, args: argparse.Namespace) -> None:
                         publish_head(head_interface, head_target, previous_head, dt)
                         previous_head = head_target
 
+                hand_command = None
                 if args.include_hands and traj.hand_targets[index]:
                     hand = traj.hand_targets[index]
+                    hand_command = {
+                        "left_hand": float(np.clip(hand.get("left_hand", 1.0), 0.0, 1.0)),
+                        "right_hand": float(np.clip(hand.get("right_hand", 1.0), 0.0, 1.0)),
+                    }
                     hand_interface.publish_command(
-                        left_position=float(np.clip(hand.get("left_hand", 1.0), 0.0, 1.0)),
-                        right_position=float(np.clip(hand.get("right_hand", 1.0), 0.0, 1.0)),
+                        left_position=hand_command["left_hand"],
+                        right_position=hand_command["right_hand"],
                     )
+                    previous_hand = hand_command
+                save_last_command_cache(args, previous_arm, previous_hand)
 
                 time.sleep(dt)
             if not args.loop:

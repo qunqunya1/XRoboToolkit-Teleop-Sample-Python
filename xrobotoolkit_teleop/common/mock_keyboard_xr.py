@@ -79,11 +79,11 @@ class MockKeyboardXR:
             "\n[Mock Keyboard XR]\n"
             "Select source: 1=left_controller, 2=right_controller, 3=headset\n"
             "Tip:          press 1/2 to select which arm to control (exclusive grip on by default)\n"
-            "Move source:   W/S(+/-X), A/D(+/-Y), R/F(+/-Z)\n"
+            "Move source:   W/S(+/-X), E/D(+/-Y), R/F(+/-Z)\n"
             "Rotate source: I/K(+/-pitch), J/L(+/-yaw), U/O(+/-roll)\n"
             "Grip toggle:   G (selected controller)\n"
             "Trigger:       T increase, Y decrease (selected controller)\n"
-            "Buttons:       B press B, P press right_axis_click\n"
+            "Buttons:       A press A, Q press Q, B press B, P press right_axis_click\n"
             "Step tuning:   ] increase step, [ decrease step\n"
             "Help:          H\n"
         )
@@ -159,7 +159,7 @@ class MockKeyboardXR:
                 self._apply_position_delta(pos_step, 0.0, 0.0)
             elif key == "s":
                 self._apply_position_delta(-pos_step, 0.0, 0.0)
-            elif key == "a":
+            elif key == "e":
                 self._apply_position_delta(0.0, pos_step, 0.0)
             elif key == "d":
                 self._apply_position_delta(0.0, -pos_step, 0.0)
@@ -194,6 +194,10 @@ class MockKeyboardXR:
                 if prefix is not None:
                     trigger_key = f"{prefix}_trigger"
                     self._key_values[trigger_key] = max(0.0, self._key_values[trigger_key] - 0.1)
+            elif key == "a":
+                self._pulse_button("A")
+            elif key == "q":
+                self._pulse_button("Q")
             elif key == "b":
                 self._pulse_button("B")
             elif key == "p":
@@ -209,7 +213,7 @@ class MockKeyboardXR:
 
         if key in {
             "1", "2", "3",
-            "w", "a", "s", "d", "r", "f",
+            "w", "e", "s", "d", "r", "f",
             "i", "j", "k", "l", "u", "o",
             "g", "t", "y", "[", "]",
         }:

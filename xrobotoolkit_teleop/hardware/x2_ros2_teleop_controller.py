@@ -1,5 +1,6 @@
 import threading
 import time
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Optional
@@ -9,6 +10,7 @@ import numpy as np
 
 from xrobotoolkit_teleop.common.base_hardware_teleop_controller import HardwareTeleopController
 from xrobotoolkit_teleop.utils.geometry import R_HEADSET_TO_WORLD
+from xrobotoolkit_teleop.utils.parallel_gripper_utils import calc_parallel_gripper_position
 
 try:
     from xrobotoolkit_teleop.hardware.interface.ros2_camera import Ros2CameraInterface
@@ -113,10 +115,11 @@ DEFAULT_X2_MANIPULATOR_CONFIG = {
 
 DEFAULT_ARM_STATE_TOPIC = "/aima/hal/joint/arm/state"
 DEFAULT_UPPER_BODY_COMMAND_TOPIC = "/upper_body/teleop_joint_states"
-DEFAULT_ARM_COMMAND_TOPIC = DEFAULT_UPPER_BODY_COMMAND_TOPIC
+DEFAULT_ARM_COMMAND_TOPIC = "/aima/hal/joint/arm/command"
 DEFAULT_HEAD_STATE_TOPIC = "/aima/hal/joint/head/state"
 DEFAULT_HEAD_COMMAND_TOPIC = "/aima/hal/joint/head/command"
 DEFAULT_HAND_COMMAND_TOPIC = "/aima/hal/joint/hand/command"
+DEFAULT_LAST_COMMAND_CACHE_PATH = Path("/tmp/x2_last_joint_command.json")
 DEFAULT_X2_CAMERA_COLOR_TOPICS = (
     "head_front=/aima/hal/sensor/rgbd_head_front/rgb_image/compressed,"
     "right_wrist=/right/rgb/image_compressed,"
@@ -533,6 +536,11 @@ class X2Ros2TeleopController(HardwareTeleopController):
         initial_state_timeout_s: float = 10.0,
         software_estop_button: str = "right_menu_button",
         software_estop_hold_s: float = 0.5,
+        teleop_enable_button: str = "",
+        teleop_disable_button: str = "",
+        teleop_toggle_debounce_s: float = 0.5,
+        start_teleop_enabled: bool = True,
+        return_inactive_arms_to_zero: bool = True,
         max_arm_joint_step_rad: float = 1.0,
         inactive_arm_return_max_step_rad: float = 0.03,
         max_head_joint_step_rad: float = 0.05,
@@ -578,6 +586,15 @@ class X2Ros2TeleopController(HardwareTeleopController):
         self.software_estop_hold_s = max(0.0, float(software_estop_hold_s))
         self._software_estop_pressed_since: float | None = None
         self._software_estop_triggered = False
+        self.teleop_enable_button = teleop_enable_button
+        self.teleop_disable_button = teleop_disable_button
+        self.teleop_enabled = bool(start_teleop_enabled)
+        self.return_inactive_arms_to_zero = bool(return_inactive_arms_to_zero)
+        self._prev_teleop_enable_button_state = False
+        self._prev_teleop_disable_button_state = False
+        self._teleop_enable_button_armed = True
+        self.teleop_toggle_debounce_s = max(0.0, float(teleop_toggle_debounce_s))
+        self._last_teleop_toggle_time = 0.0
         self.max_arm_joint_step_rad = max(0.0, float(max_arm_joint_step_rad))
         self.inactive_arm_return_max_step_rad = max(0.0, float(inactive_arm_return_max_step_rad))
         self.max_head_joint_step_rad = max(0.0, float(max_head_joint_step_rad))
@@ -645,7 +662,8 @@ class X2Ros2TeleopController(HardwareTeleopController):
         self.camera_interface: Optional[Ros2CameraInterface] = None
         self._prev_arm_targets: Optional[Dict[str, float]] = None
         self._prev_head_targets: Optional[Dict[str, float]] = None
-        self._prev_hand_targets = {"left_hand": 1.0, "right_hand": 1.0}
+        self._prev_hand_targets: Optional[Dict[str, float]] = None
+        self._hand_control_armed = {"left_hand": True, "right_hand": True}
         self._last_active_state = {name: False for name in manipulator_config.keys()}
         self.arm_joint_offsets: Dict[str, int] = {}
         self.head_joint_offsets: Dict[str, int] = {}
@@ -926,10 +944,16 @@ class X2Ros2TeleopController(HardwareTeleopController):
             start_time = time.time()
             try:
                 with self._control_state_lock:
-                    self._update_gripper_target()
-                    self._pre_ik_update()
-                    self._update_ik()
-                    self._handle_activation_edges()
+                    if self.teleop_enabled:
+                        self._update_gripper_target()
+                        self._pre_ik_update()
+                        self._update_ik()
+                        self._handle_activation_edges()
+                    else:
+                        self._update_robot_state()
+                        self.placo_robot.update_kinematics()
+                        self._sync_end_effector_poses_to_tasks_silent()
+                        self._reset_teleop_references()
                     if self.visualize_placo:
                         self._update_placo_viz()
             except RuntimeError as exc:
@@ -1020,6 +1044,9 @@ class X2Ros2TeleopController(HardwareTeleopController):
         return self._get_control_signal_value(config.get("control_trigger")) > threshold
 
     def _apply_inactive_arm_zero_targets(self, targets: Dict[str, float]) -> Dict[str, float]:
+        if not self.return_inactive_arms_to_zero:
+            return dict(targets)
+
         adjusted_targets = dict(targets)
         if not self._arm_is_active_or_pending("left_arm"):
             for joint_name in self.left_arm_hardware_joint_names:
@@ -1029,12 +1056,29 @@ class X2Ros2TeleopController(HardwareTeleopController):
                 adjusted_targets[joint_name] = self.arm_return_zero_targets[joint_name]
         return adjusted_targets
 
+    def _apply_inactive_arm_hold_targets(
+        self,
+        targets: Dict[str, float],
+        hold_targets: Dict[str, float],
+    ) -> Dict[str, float]:
+        if self.return_inactive_arms_to_zero:
+            return dict(targets)
+
+        adjusted_targets = dict(targets)
+        if not self.active.get("left_arm", False):
+            for joint_name in self.left_arm_hardware_joint_names:
+                adjusted_targets[joint_name] = hold_targets[joint_name]
+        if not self.active.get("right_arm", False):
+            for joint_name in self.right_arm_hardware_joint_names:
+                adjusted_targets[joint_name] = hold_targets[joint_name]
+        return adjusted_targets
+
     def _apply_inactive_arm_return_step_limit(
         self,
         targets: Dict[str, float],
         reference_targets: Dict[str, float],
     ) -> Dict[str, float]:
-        if self.inactive_arm_return_max_step_rad <= 0.0:
+        if not self.return_inactive_arms_to_zero or self.inactive_arm_return_max_step_rad <= 0.0:
             return dict(targets)
 
         limited_targets = dict(targets)
@@ -1165,6 +1209,250 @@ class X2Ros2TeleopController(HardwareTeleopController):
                 self._prev_arm_targets = None
             self._last_active_state[arm_name] = is_active
 
+    def _reset_teleop_references(self):
+        for arm_name in self.manipulator_config.keys():
+            self.active[arm_name] = False
+            self._last_active_state[arm_name] = False
+            self.ref_ee_xyz[arm_name] = None
+            self.ref_ee_quat[arm_name] = None
+            self.ref_controller_xyz[arm_name] = None
+            self.ref_controller_quat[arm_name] = None
+            self.filtered_controller_xyz[arm_name] = None
+            self.filtered_controller_quat[arm_name] = None
+        self.ref_tracker_xyz.clear()
+        self.ref_robot_xyz.clear()
+
+    def _sync_end_effector_poses_to_tasks_silent(self):
+        for name, config in self.manipulator_config.items():
+            ee_xyz, ee_quat = self._get_link_pose(config["link_name"])
+            if self.effector_control_mode[name] == "position":
+                self.effector_task[name].target_world = ee_xyz
+            else:
+                ee_target = tf.quaternion_matrix(ee_quat)
+                ee_target[:3, 3] = ee_xyz
+                self.effector_task[name].T_world_frame = ee_target
+
+    def _current_arm_hold_targets(self) -> Dict[str, float]:
+        current_positions = self.arm_interface.get_joint_positions()
+        return {
+            joint_name: self._clip_target(joint_name, current_positions.get(joint_name, 0.0))
+            for joint_name in self.arm_hardware_joint_names
+        }
+
+    def _load_cached_takeover_targets(self) -> tuple[Optional[Dict[str, float]], Optional[Dict[str, float]]]:
+        try:
+            with DEFAULT_LAST_COMMAND_CACHE_PATH.open("r", encoding="utf-8") as f:
+                cached = json.load(f)
+        except FileNotFoundError:
+            return None, None
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"Warning: failed to read command cache {DEFAULT_LAST_COMMAND_CACHE_PATH}: {exc}")
+            return None, None
+
+        age_s = time.time() - float(cached.get("timestamp", 0.0))
+        if age_s > 120.0:
+            print(f"Warning: ignoring stale command cache ({age_s:.1f}s old).")
+            return None, None
+
+        arm = cached.get("arm_command")
+        hand = cached.get("hand_command")
+        arm_targets = None
+        if isinstance(arm, dict) and all(joint_name in arm for joint_name in self.arm_hardware_joint_names):
+            arm_targets = {
+                joint_name: self._clip_target(joint_name, float(arm[joint_name]))
+                for joint_name in self.arm_hardware_joint_names
+            }
+        hand_targets = None
+        if isinstance(hand, dict):
+            hand_targets = {
+                "left_hand": float(np.clip(hand.get("left_hand", 1.0), 0.0, 1.0)),
+                "right_hand": float(np.clip(hand.get("right_hand", 1.0), 0.0, 1.0)),
+            }
+        return arm_targets, hand_targets
+
+    def _save_last_command_cache(
+        self,
+        arm_targets: Dict[str, float],
+        hand_targets: Optional[Dict[str, float]],
+    ) -> None:
+        payload = {
+            "timestamp": time.time(),
+            "arm_command_topic": self.arm_command_topic,
+            "hand_command_topic": self.hand_command_topic,
+            "arm_command": {joint_name: float(value) for joint_name, value in arm_targets.items()},
+            "hand_command": (
+                {name: float(value) for name, value in hand_targets.items()}
+                if hand_targets is not None
+                else None
+            ),
+        }
+        try:
+            with DEFAULT_LAST_COMMAND_CACHE_PATH.open("w", encoding="utf-8") as f:
+                json.dump(payload, f)
+        except OSError as exc:
+            print(f"Warning: failed to write command cache {DEFAULT_LAST_COMMAND_CACHE_PATH}: {exc}")
+
+    def _commanded_arm_hold_targets(self) -> Dict[str, float]:
+        if self._prev_arm_targets is not None:
+            return dict(self._prev_arm_targets)
+
+        cached_arm, cached_hand = self._load_cached_takeover_targets()
+        if cached_arm is not None:
+            print(f"Using cached arm command from {DEFAULT_LAST_COMMAND_CACHE_PATH} as hold target.")
+            self._prev_arm_targets = dict(cached_arm)
+            if cached_hand is not None:
+                self._prev_hand_targets = dict(cached_hand)
+                self._sync_gripper_targets_from_hand_targets(cached_hand)
+            return dict(cached_arm)
+
+        print("Warning: no recent cached arm command found; falling back to measured arm state.")
+        self._prev_arm_targets = self._current_arm_hold_targets()
+        return dict(self._prev_arm_targets)
+
+    def _sync_incremental_takeover_state(self):
+        arm_hold_targets = (
+            self._commanded_arm_hold_targets()
+            if not self.return_inactive_arms_to_zero
+            else self._current_arm_hold_targets()
+        )
+        self._update_robot_state()
+        if not self.return_inactive_arms_to_zero:
+            for model_joint_name in self.arm_model_joint_names:
+                hardware_joint_name = self.model_to_hardware_joint_map[model_joint_name]
+                self.placo_robot.state.q[self.arm_joint_offsets[model_joint_name]] = arm_hold_targets[hardware_joint_name]
+        self.placo_robot.update_kinematics()
+        self._sync_end_effector_poses_to_tasks_silent()
+        self._prev_arm_targets = dict(arm_hold_targets)
+        if self._prev_hand_targets is not None and not self.return_inactive_arms_to_zero:
+            self._sync_gripper_targets_from_hand_targets(self._prev_hand_targets)
+            self._hand_control_armed = {"left_hand": False, "right_hand": False}
+        if self.enable_head_state_feedback:
+            self.head_target_positions = self.head_interface.get_joint_positions()
+        self._prev_head_targets = dict(self.head_target_positions)
+        self._reset_teleop_references()
+
+    def _set_teleop_enabled(self, enabled: bool, source_button: Optional[str] = None):
+        enabled = bool(enabled)
+        if self.teleop_enabled == enabled:
+            return
+
+        now = time.time()
+        if (
+            source_button is not None
+            and self.teleop_toggle_debounce_s > 0.0
+            and (now - self._last_teleop_toggle_time) < self.teleop_toggle_debounce_s
+        ):
+            print(
+                f"Ignored teleop toggle from '{source_button}' "
+                f"within debounce window ({self.teleop_toggle_debounce_s:.2f}s)."
+            )
+            return
+        self._last_teleop_toggle_time = now
+
+        self.teleop_enabled = enabled
+        self._sync_incremental_takeover_state()
+        button_name = source_button or (
+            self.teleop_enable_button if enabled else self.teleop_disable_button
+        )
+        if enabled:
+            print(
+                f"--- Incremental teleoperation ENABLED by '{button_name}'. "
+                "Current robot state is the takeover baseline. ---"
+            )
+        else:
+            print(
+                f"--- Incremental teleoperation DISABLED by '{button_name}'. "
+                "Holding current robot state. ---"
+            )
+
+    def _read_button_state_safely(self, button_name: str) -> bool:
+        try:
+            return bool(self.xr_client.get_button_state_by_name(button_name))
+        except Exception as exc:
+            print(f"Failed to read teleop button '{button_name}': {exc}")
+            return False
+
+    def _check_teleop_mode_buttons(self):
+        enable_button = str(self.teleop_enable_button).strip()
+        disable_button = str(self.teleop_disable_button).strip()
+        enable_pressed = (
+            self._read_button_state_safely(enable_button)
+            if enable_button
+            else False
+        )
+        disable_pressed = (
+            self._read_button_state_safely(disable_button)
+            if disable_button and disable_button != enable_button
+            else False
+        )
+
+        if enable_button and not enable_pressed:
+            self._teleop_enable_button_armed = True
+
+        if (
+            enable_pressed
+            and not self._prev_teleop_enable_button_state
+            and self._teleop_enable_button_armed
+        ):
+            if not disable_button or disable_button == enable_button:
+                self._set_teleop_enabled(not self.teleop_enabled, enable_button)
+            else:
+                self._set_teleop_enabled(True, enable_button)
+        if disable_pressed and not self._prev_teleop_disable_button_state:
+            self._set_teleop_enabled(False, disable_button)
+
+        self._prev_teleop_enable_button_state = enable_pressed
+        self._prev_teleop_disable_button_state = disable_pressed
+
+    def _sync_gripper_targets_from_hand_targets(self, hand_targets: Dict[str, float]) -> None:
+        hand_to_arm = {
+            "left_hand": "left_arm",
+            "right_hand": "right_arm",
+        }
+        for hand_name, arm_name in hand_to_arm.items():
+            if hand_name not in hand_targets:
+                continue
+            gripper_config = self.manipulator_config.get(arm_name, {}).get("gripper_config")
+            if not gripper_config:
+                continue
+            for joint_name in gripper_config["joint_names"]:
+                self.gripper_pos_target[arm_name][joint_name] = float(
+                    np.clip(hand_targets[hand_name], 0.0, 1.0)
+                )
+
+    def _update_gripper_target(self):
+        for gripper_name in self.manipulator_config.keys():
+            if "gripper_config" not in self.manipulator_config[gripper_name]:
+                continue
+
+            gripper_config = self.manipulator_config[gripper_name]["gripper_config"]
+            gripper_type = gripper_config["type"]
+            trigger_value = self.xr_client.get_key_value_by_name(gripper_config["gripper_trigger"])
+            self.gripper_trigger_value[gripper_name] = float(trigger_value)
+
+            active_only = bool(gripper_config.get("active_only", False))
+            if active_only and not self.active.get(gripper_name, False):
+                self.gripper_trigger_when_active[gripper_name] = None
+                continue
+            self.gripper_trigger_when_active[gripper_name] = float(trigger_value)
+
+            hand_name = "left_hand" if gripper_name == "left_arm" else "right_hand"
+            if not self._hand_control_armed.get(hand_name, True):
+                if float(trigger_value) <= 0.05:
+                    continue
+                self._hand_control_armed[hand_name] = True
+
+            if gripper_type == "parallel":
+                for joint_name, open_pos, close_pos in zip(
+                    gripper_config["joint_names"],
+                    gripper_config["open_pos"],
+                    gripper_config["close_pos"],
+                ):
+                    gripper_pos = calc_parallel_gripper_position(open_pos, close_pos, trigger_value)
+                    self.gripper_pos_target[gripper_name][joint_name] = gripper_pos
+            else:
+                raise ValueError(f"Unsupported gripper type: {gripper_type}")
+
     def _check_software_estop(self) -> bool:
         if self._software_estop_triggered:
             return True
@@ -1221,10 +1509,20 @@ class X2Ros2TeleopController(HardwareTeleopController):
             if self._check_software_estop():
                 return
 
+            self._check_teleop_mode_buttons()
+
             current_arm_positions = self.arm_interface.get_joint_positions()
             current_arm_velocities = self.arm_interface.get_joint_velocities()
-            raw_arm_targets, arm_targets = self._build_arm_targets()
-            arm_targets = self._apply_inactive_arm_zero_targets(arm_targets)
+            if self.teleop_enabled:
+                raw_arm_targets, arm_targets = self._build_arm_targets()
+                arm_targets = self._apply_inactive_arm_zero_targets(arm_targets)
+                commanded_hold_targets = self._prev_arm_targets or current_arm_positions
+                arm_targets = self._apply_inactive_arm_hold_targets(arm_targets, commanded_hold_targets)
+            else:
+                if self._prev_arm_targets is None:
+                    self._prev_arm_targets = self._commanded_arm_hold_targets()
+                arm_targets = dict(self._prev_arm_targets)
+                raw_arm_targets = dict(arm_targets)
             clipped_arm_targets = dict(arm_targets)
             if self.arm_smoother is not None:
                 arm_targets, arm_velocities = self.arm_smoother.smooth_targets(
@@ -1287,12 +1585,13 @@ class X2Ros2TeleopController(HardwareTeleopController):
                 command_specs=self.command_specs,
             )
             hand_targets = self._build_hand_targets()
-            if self.hand_interface is not None:
+            if self.hand_interface is not None and hand_targets is not None:
                 self.hand_interface.publish_command(
                     left_position=hand_targets["left_hand"],
                     right_position=hand_targets["right_hand"],
                 )
-            self._prev_hand_targets = dict(hand_targets)
+                self._prev_hand_targets = dict(hand_targets)
+            self._save_last_command_cache(arm_targets, self._prev_hand_targets)
             self._maybe_print_targets(
                 raw_arm_targets,
                 clipped_arm_targets,
@@ -1303,8 +1602,26 @@ class X2Ros2TeleopController(HardwareTeleopController):
             )
             self._prev_head_targets = dict(self.head_target_positions)
 
-    def _build_hand_targets(self) -> Dict[str, float]:
-        hand_targets = {"left_hand": 1.0, "right_hand": 1.0}
+    def _build_hand_targets(self) -> Optional[Dict[str, float]]:
+        if not self.teleop_enabled:
+            return dict(self._prev_hand_targets) if self._prev_hand_targets is not None else None
+
+        hand_targets = (
+            dict(self._prev_hand_targets)
+            if self._prev_hand_targets is not None
+            else {"left_hand": 1.0, "right_hand": 1.0}
+        )
+        if self._prev_hand_targets is None and not self.return_inactive_arms_to_zero:
+            trigger_values = []
+            for config in self.manipulator_config.values():
+                gripper_config = config.get("gripper_config")
+                if gripper_config:
+                    trigger_values.append(
+                        float(self.xr_client.get_key_value_by_name(gripper_config["gripper_trigger"]))
+                    )
+            if max(trigger_values, default=0.0) <= 0.05:
+                return None
+
         for arm_name, config in self.manipulator_config.items():
             gripper_config = config.get("gripper_config")
             if not gripper_config:
@@ -1335,7 +1652,12 @@ class X2Ros2TeleopController(HardwareTeleopController):
                 else {joint_name: 0.0 for joint_name in self.head_hardware_joint_names}
             ),
             "head_command": self._prev_head_targets or {},
-            "hand_command": dict(self._prev_hand_targets),
+            "hand_command": dict(self._prev_hand_targets) if self._prev_hand_targets is not None else {},
+            "teleop_enabled": bool(self.teleop_enabled),
+            "arm_active": {
+                "left_arm": bool(self.active.get("left_arm", False)),
+                "right_arm": bool(self.active.get("right_arm", False)),
+            },
             "hand_trigger_raw": {
                 "left_hand": self.gripper_trigger_value.get("left_arm"),
                 "right_hand": self.gripper_trigger_value.get("right_arm"),

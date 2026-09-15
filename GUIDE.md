@@ -115,7 +115,7 @@ PYTHONNOUSERSITE=1 python3 scripts/hardware/reset_x2_upper_body_zero.py \
 
 ```bash
 PYTHONNOUSERSITE=1 python3 scripts/hardware/teleop_x2_upper_body_hardware.py \
-  --log-dir /media/xlq/8E34-513F/log2\
+  --log-dir logs/x2_upper_body_hardware \
   --control-rate-hz 50
 ```
 
@@ -361,7 +361,7 @@ python3 scripts/hardware/replay_x2_collected_data_on_hardware.py \
 source /opt/ros/humble/setup.bash
 source ros2_ws/install/setup.bash
 PYTHONNOUSERSITE=1 python3 scripts/hardware/replay_x2_collected_data_on_hardware.py \
-  /media/xlq/8E34-513F/log/teleop_log_20260521_150158_75.pkl\
+  logs/x2_upper_body_hardware/teleop_log_20260914_162016_1.pkl \
   --execute-hardware \
   --move-to-start \
   --speed 0.5
@@ -402,7 +402,78 @@ PYTHONNOUSERSITE=1 python3 -m pip install pyarrow
 - 先不加 `--execute-hardware` dry-run，确认最大单步变化和帧数合理。
 - 第一次实机执行用低速、短片段，并保持急停可用。
 
-### 2.9 将实机日志转换为 LeRobot v3 数据集
+### 2.9 轨迹播放后的纯增量遥操介入
+
+该功能用于测试“机器人正在执行一条已采集轨迹，中途停止播放，然后人工接管继续遥操”的流程。
+
+默认行为不变：
+- 不传 `--teleop-enable-button` 时，实机遥操脚本仍按原项目逻辑启动。
+- 默认 `--start-teleop-enabled=True`，启动后直接进入遥操。
+- 默认 `--return-inactive-arms-to-zero=True`，未激活的手臂仍会回到默认收回姿态。
+
+只有显式传入下面这些参数时，才进入新增的纯增量介入模式：
+
+```bash
+PYTHONNOUSERSITE=1 python3 scripts/hardware/teleop_x2_upper_body_hardware.py --log-dir logs/x2_upper_body_hardware --teleop-enable-button A --no-start-teleop-enabled --no-return-inactive-arms-to-zero --debug-print-targets --control-rate-hz 50
+```
+
+按键规则：
+- `A`：进入或退出人工介入。
+- `left_grip` / `right_grip`：沿用原项目规则，按住后分别激活左臂/右臂遥操。
+- `left_trigger` / `right_trigger`：沿用原项目规则，控制左夹爪/右夹爪。
+- `B`：开始/停止日志采集。
+- `right_axis_click`：丢弃当前日志。
+- 长按 `right_menu_button`：软件急停。
+
+推荐测试流程：
+1. 先采集一条正常遥操轨迹，得到 `logs/x2_upper_body_hardware/teleop_log_YYYYMMDD_HHMMSS_N.pkl`。
+2. 播放这条轨迹，首次建议低速：
+
+```bash
+PYTHONNOUSERSITE=1 python3 scripts/hardware/replay_x2_collected_data_on_hardware.py logs/x2_upper_body_hardware/teleop_log_YYYYMMDD_HHMMSS_N.pkl --execute-hardware --move-to-start --speed 0.5
+```
+
+3. 播放到想介入的位置时，用 `Ctrl+C` 停止 replay。
+4. 立即启动纯增量介入遥操：
+
+```bash
+PYTHONNOUSERSITE=1 python3 scripts/hardware/teleop_x2_upper_body_hardware.py --log-dir logs/x2_upper_body_hardware --teleop-enable-button A --no-start-teleop-enabled --no-return-inactive-arms-to-zero --debug-print-targets --control-rate-hz 50
+```
+
+5. 发送完指令后，要等15秒左右再按一次 `A` 进入介入，否则没有反应。（介入的时候，机械臂和夹爪保持不动），终端应打印：
+
+```text
+--- Incremental teleoperation ENABLED by 'A'. Current robot state is the takeover baseline. ---
+```
+
+6. 按住 `left_grip` 或 `right_grip` 后移动手柄，终端应打印 `left_arm is activated.` 或 `right_arm is activated.`，对应手臂开始跟随遥操增量。 夹爪按下，还是会直接全部打开。
+7. 再按一次 `A` 退出介入，机械臂保持最后下发的位置。
+8.下次介入，依旧需要等待一会，再A.
+
+介入时的保持逻辑：
+- 手臂保持使用“最后一次发送给关节控制的话题命令”，不是直接使用实机当前回传 state。这样可以避免无重力补偿时，实际位置和命令位置有偏差导致按 A 后手臂下掉。
+- replay 脚本会把最后一次手臂和夹爪命令写入 `/tmp/x2_last_joint_command.json`，teleop 介入时会优先读取这个文件作为接管基准。
+- 如果缓存超过 120 秒，会被认为过期，脚本会退回使用实机当前 state。
+- 夹爪介入时先保持 replay 最后发送的 `hand_command`。如果介入时夹爪是闭合的，但 `left_trigger/right_trigger` 是松开的，夹爪仍会保持闭合；只有当你实际按过一次对应 trigger 后，该夹爪才重新交给 trigger 控制。
+
+新增参数说明：
+- `--teleop-enable-button A`：指定 `A` 作为介入开关；没有指定时不启用新增开关逻辑。
+- `--teleop-disable-button`：可选，指定单独退出介入的按键；不指定时，`A` 同时负责进入和退出。
+- `--teleop-toggle-debounce-s 0.5`：介入开关防抖时间，避免一次按键被识别成多次切换。
+- `--no-start-teleop-enabled`：启动后先不进入遥操，等待按 `A`。
+- `--no-return-inactive-arms-to-zero`：未激活的手臂保持最后命令位置，不自动回默认收回姿态。
+- `--debug-print-targets`：打印 `ARM raw->clip`、`ARM clip->final`、`ARM current/target/delta`，用于确认目标值是否在变化。
+- `--debug-print-hz 5`：调试打印频率。
+- `--enable-ruckig-smoothing` / `--no-enable-ruckig-smoothing`：是否启用 Ruckig 平滑。
+- `--max-arm-joint-step-rad 1.0`：每个控制周期允许的最大手臂关节目标变化，单位 rad。
+
+命令行注意事项：
+- `tyro` 的布尔参数不要写 `--flag True`，开启直接写 `--flag`，关闭写 `--no-flag`。
+- 多行命令每一行末尾必须有 `\`，并且 `\` 后面不能再有空格。
+- 如果不确定换行是否正确，直接使用单行命令最稳。
+- 路径不要写成 `/logs/...`，除非日志真的在系统根目录 `/logs`；仓库内日志应写 `logs/...` 或绝对路径 `/home/lj/XRoboToolkit-Teleop-Sample-Python/logs/...`。
+
+### 2.10 将实机日志转换为 LeRobot v3 数据集
 
 如果你已经采集好一条或多条实机 `.pkl` 日志，可以使用：
 
