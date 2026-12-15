@@ -6,6 +6,8 @@ Pico teleoperation demo written in python for both mujoco simulation and robot h
 
 This project provides a framework for controlling robots in robot hardware and MuJoCo simulation through XR (VR/AR) input devices. It allows users to manipulate robot arms using natural hand movements captured through XR controllers.
 
+For X2 Ultra deployments using the X2 Robot Workbench, see the [X2 Workbench integration](integrations/x2_workbench/README.md).
+
 ## Installation
 1. Download and install [XRoboToolkit PC Service](https://github.com/XR-Robotics/XRoboToolkit-PC-Service). Run the installed program before running the following demo.
 
